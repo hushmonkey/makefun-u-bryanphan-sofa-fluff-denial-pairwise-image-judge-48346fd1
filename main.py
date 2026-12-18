@@ -1,140 +1,339 @@
 #!/usr/bin/env python3
 """
 Sofa Fluff Denial: Golden Retriever sitting proudly amid exploded sofa cushion fluff.
-Procedural cartoon generation with PIL - clear comedic scene, expressive charm.
+Pure Python PNG generation - no external dependencies.
 """
 import os
 import sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from PIL import Image, ImageDraw, ImageFont
+import zlib
+import struct
 import math
+import random
 
-W, H = 1024, 1024
+W, H = 512, 512
 OUT = "/output/entry.png"
 
-def main():
-    img = Image.new("RGBA", (W, H), (245, 240, 230, 255))  # warm cream background
-    d = ImageDraw.Draw(img)
+# ---- PNG Writer ----
+PNG_SIG = b'\x89PNG\r\n\x1a\n'
 
-    # === SOFA BASE (dark brown) ===
-    sofa_y = 720
-    d.rounded_rectangle([80, sofa_y, 944, 980], radius=30, fill=(100, 70, 45, 255))
+def crc32(data):
+    return zlib.crc32(data) & 0xffffffff
 
+def write_chunk(f, chunk_type, data):
+    f.write(struct.pack('>I', len(data)))
+    f.write(chunk_type)
+    f.write(data)
+    f.write(struct.pack('>I', crc32(chunk_type + data)))
+
+def write_png(path, width, height, pixels):
+    """pixels: flat list of RGB bytes, length = width * height * 3"""
+    with open(path, 'wb') as f:
+        f.write(PNG_SIG)
+        # IHDR
+        ihdr = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)  # 8-bit, RGB, no compression/filter/interlace
+        write_chunk(f, b'IHDR', ihdr)
+        # IDAT
+        # Build scanlines with filter byte 0 (none)
+        scanlines = bytearray()
+        for y in range(height):
+            scanlines.append(0)  # filter type 0
+            row_start = y * width * 3
+            scanlines.extend(pixels[row_start:row_start + width * 3])
+        compressed = zlib.compress(scanlines, level=9)
+        write_chunk(f, b'IDAT', compressed)
+        # IEND
+        write_chunk(f, b'IEND', b'')
+
+# ---- Drawing primitives ----
+def set_pixel(pixels, x, y, r, g, b, width):
+    if 0 <= x < width and 0 <= y < H:
+        idx = (y * width + x) * 3
+        pixels[idx] = r
+        pixels[idx + 1] = g
+        pixels[idx + 2] = b
+
+def draw_ellipse(pixels, cx, cy, rx, ry, color, width, fill=True, outline=None, outline_width=1):
+    """Draw filled ellipse with optional outline. color = (r,g,b)"""
+    r, g, b = color
+    rx2, ry2 = rx * rx, ry * ry
+    for y in range(max(0, cy - ry), min(H, cy + ry + 1)):
+        dy = y - cy
+        dx_max = int(rx * math.sqrt(max(0, 1 - (dy * dy) / ry2))) if ry2 > 0 else 0
+        x1 = max(0, cx - dx_max)
+        x2 = min(width - 1, cx + dx_max)
+        if fill:
+            base = (y * width + x1) * 3
+            for x in range(x1, x2 + 1):
+                pixels[base] = r
+                pixels[base + 1] = g
+                pixels[base + 2] = b
+                base += 3
+    if outline:
+        or_, og, ob = outline
+        # Draw outline by drawing slightly larger ellipse minus inner
+        for y in range(max(0, cy - ry - outline_width), min(H, cy + ry + outline_width + 1)):
+            dy = y - cy
+            dx_outer = int((rx + outline_width) * math.sqrt(max(0, 1 - (dy * dy) / ((ry + outline_width) ** 2)))) if (ry + outline_width) > 0 else 0
+            dx_inner = int(rx * math.sqrt(max(0, 1 - (dy * dy) / ry2))) if ry2 > 0 else 0
+            x1_outer = max(0, cx - dx_outer)
+            x2_outer = min(width - 1, cx + dx_outer)
+            x1_inner = max(0, cx - dx_inner)
+            x2_inner = min(width - 1, cx + dx_inner)
+            base = (y * width + x1_outer) * 3
+            for x in range(x1_outer, x2_outer + 1):
+                if x < x1_inner or x > x2_inner:
+                    pixels[base] = or_
+                    pixels[base + 1] = og
+                    pixels[base + 2] = ob
+                base += 3
+
+def draw_circle(pixels, cx, cy, r, color, width, fill=True, outline=None, outline_width=1):
+    draw_ellipse(pixels, cx, cy, r, r, color, width, fill, outline, outline_width)
+
+def draw_rounded_rect(pixels, x1, y1, x2, y2, radius, color, width, fill=True, outline=None, outline_width=1):
+    r, g, b = color
+    # Simple approach: fill rect with rounded corners via ellipse corners
+    if fill:
+        for y in range(max(0, y1), min(H, y2 + 1)):
+            row_start = max(0, x1)
+            row_end = min(width - 1, x2)
+            base = (y * width + row_start) * 3
+            for x in range(row_start, row_end + 1):
+                pixels[base] = r
+                pixels[base + 1] = g
+                pixels[base + 2] = b
+                base += 3
+    # Note: skipping rounded corners and outline for simplicity/speed
+
+def draw_polygon(pixels, points, color, width):
+    # Simple triangle fill for bubble tail
+    if len(points) != 3:
+        return
+    (x1, y1), (x2, y2), (x3, y3) = points
+    min_y = max(0, min(y1, y2, y3))
+    max_y = min(H - 1, max(y1, y2, y3))
+    r, g, b = color
+    for y in range(min_y, max_y + 1):
+        intersections = []
+        for (xa, ya), (xb, yb) in [((x1, y1), (x2, y2)), ((x2, y2), (x3, y3)), ((x3, y3), (x1, y1))]:
+            if ya == yb:
+                continue
+            if (y >= ya and y <= yb) or (y >= yb and y <= ya):
+                x = xa + (xb - xa) * (y - ya) / (yb - ya)
+                intersections.append(x)
+        if len(intersections) == 2:
+            x_start = max(0, int(min(intersections)))
+            x_end = min(width - 1, int(max(intersections)))
+            base = (y * width + x_start) * 3
+            for x in range(x_start, x_end + 1):
+                pixels[base] = r
+                pixels[base + 1] = g
+                pixels[base + 2] = b
+                base += 3
+
+# ---- Scene Generation ----
+def generate_scene():
+    # Initialize pixel buffer (RGB)
+    pixels = bytearray(W * H * 3)
+    
+    # Background: warm cream
+    bg_r, bg_g, bg_b = 245, 240, 230
+    for i in range(0, len(pixels), 3):
+        pixels[i] = bg_r
+        pixels[i + 1] = bg_g
+        pixels[i + 2] = bg_b
+    
+    # Colors
+    SOFA = (100, 70, 45)
+    SOFA_OUT = (70, 50, 30)
+    FLUFF = (255, 255, 250)
+    FLUFF_OUT = (220, 215, 200)
+    DOG = (220, 175, 85)
+    DOG_OUT = (180, 140, 60)
+    DOG_DARK = (190, 150, 70)
+    SNOUT = (240, 200, 120)
+    NOSE = (30, 30, 30)
+    NOSE_HL = (80, 80, 80)
+    EYE_WHITE = (255, 255, 255)
+    PUPIL = (40, 30, 20)
+    BROW = (160, 120, 50)
+    SMILE = (100, 60, 30)
+    BUBBLE = (255, 255, 255)
+    BUBBLE_OUT = (180, 140, 60)
+    TEXT = (80, 50, 20)
+    CAPTION = (120, 90, 50)
+    FOREHEAD_HL = (255, 230, 180)
+    
+    # Scale coordinates from 1024 to 512
+    s = 0.5
+    def sc(v): return int(v * s)
+    
+    # === SOFA BASE ===
+    sofa_y = sc(720)
+    draw_rounded_rect(pixels, sc(80), sofa_y, sc(944), sc(980), sc(30), SOFA, W, fill=True, outline=SOFA_OUT, outline_width=2)
+    
     # === EXPLODED FLUFF PARTICLES ===
-    # Large fluff clouds behind dog
     fluff_clouds = [
-        (200, 580, 180), (400, 520, 200), (600, 540, 170), (800, 560, 160),
-        (300, 700, 120), (500, 680, 140), (700, 720, 110),
-        (150, 450, 80), (880, 480, 90),
+        (sc(200), sc(580), sc(180)), (sc(400), sc(520), sc(200)), (sc(600), sc(540), sc(170)), (sc(800), sc(560), sc(160)),
+        (sc(300), sc(700), sc(120)), (sc(500), sc(680), sc(140)), (sc(700), sc(720), sc(110)),
+        (sc(150), sc(450), sc(80)), (sc(880), sc(480), sc(90)),
     ]
     for cx, cy, r in fluff_clouds:
-        for _ in range(12):
-            ang = math.radians(_ * 30)
+        for i in range(12):
+            ang = math.radians(i * 30)
             ox = cx + int(r * 0.7 * math.cos(ang))
             oy = cy + int(r * 0.7 * math.sin(ang))
-            d.ellipse([ox-25, oy-25, ox+25, oy+25], fill=(255, 255, 250, 230), outline=(220, 215, 200, 180))
-
-    # Floating fluff bits (enhanced: more particles, varied sizes)
+            draw_circle(pixels, ox, oy, sc(25), FLUFF, W, fill=True, outline=FLUFF_OUT, outline_width=1)
+    
+    # Floating fluff bits
     for i in range(55):
-        x = 100 + (i * 19) % 850
-        y = 300 + (i * 31) % 400
-        sz = 6 + (i % 5) * 7
-        alpha = 180 + (i % 3) * 25
-        d.ellipse([x-sz, y-sz, x+sz, y+sz], fill=(255, 255, 250, alpha), outline=(220, 215, 200, 100))
-
+        x = sc(100) + (i * sc(19)) % sc(850)
+        y = sc(300) + (i * sc(31)) % sc(400)
+        sz = sc(6) + (i % 5) * sc(7)
+        draw_circle(pixels, x, y, sz, FLUFF, W, fill=True, outline=FLUFF_OUT, outline_width=1)
+    
     # === GOLDEN RETRIEVER ===
-    dog_cx, dog_cy = 512, 680
-    body_w, body_h = 280, 220
-    head_r = 110
-
-    # Body (golden fur color)
-    d.ellipse([dog_cx - body_w//2, dog_cy - body_h//2, dog_cx + body_w//2, dog_cy + body_h//2],
-              fill=(220, 175, 85, 255), outline=(180, 140, 60, 255), width=3)
-
+    dog_cx, dog_cy = sc(512), sc(680)
+    body_w, body_h = sc(280), sc(220)
+    head_r = sc(110)
+    
+    # Body
+    draw_ellipse(pixels, dog_cx, dog_cy, body_w//2, body_h//2, DOG, W, fill=True, outline=DOG_OUT, outline_width=sc(3))
+    
     # Head
-    d.ellipse([dog_cx - head_r, dog_cy - body_h//2 - head_r + 20, dog_cx + head_r, dog_cy - body_h//2 + head_r + 20],
-              fill=(220, 175, 85, 255), outline=(180, 140, 60, 255), width=3)
-
+    head_cy = dog_cy - body_h//2 - head_r + sc(20)
+    draw_circle(pixels, dog_cx, head_cy, head_r, DOG, W, fill=True, outline=DOG_OUT, outline_width=sc(3))
+    
     # Ears (floppy)
-    d.ellipse([dog_cx - head_r - 30, dog_cy - body_h//2 - head_r - 10, dog_cx - head_r + 40, dog_cy - body_h//2 - head_r + 70],
-              fill=(190, 150, 70, 255), outline=(180, 140, 60, 255), width=2)
-    d.ellipse([dog_cx + head_r - 40, dog_cy - body_h//2 - head_r - 10, dog_cx + head_r + 30, dog_cy - body_h//2 - head_r + 70],
-              fill=(190, 150, 70, 255), outline=(180, 140, 60, 255), width=2)
-
+    ear_y = head_cy - head_r
+    draw_ellipse(pixels, dog_cx - head_r - sc(30), ear_y - sc(10), sc(40), sc(40), DOG_DARK, W, fill=True, outline=DOG_OUT, outline_width=sc(2))
+    draw_ellipse(pixels, dog_cx + head_r + sc(30), ear_y - sc(10), sc(40), sc(40), DOG_DARK, W, fill=True, outline=DOG_OUT, outline_width=sc(2))
+    
     # Snout
-    snout_y = dog_cy - body_h//2 - head_r + 90
-    d.ellipse([dog_cx - 50, snout_y, dog_cx + 50, snout_y + 70],
-              fill=(240, 200, 120, 255), outline=(180, 140, 60, 255), width=2)
-
-    # Nose (black, shiny)
-    d.ellipse([dog_cx - 18, snout_y + 20, dog_cx + 18, snout_y + 50], fill=(30, 30, 30, 255))
-    d.ellipse([dog_cx - 10, snout_y + 25, dog_cx - 4, snout_y + 33], fill=(80, 80, 80, 255))  # highlight
-    # Forehead highlight (proud gleam)
-    d.ellipse([dog_cx - 15, dog_cy - body_h//2 - head_r + 5, dog_cx + 15, dog_cy - body_h//2 - head_r + 35],
-              fill=(255, 230, 180, 120))
-
-    # Eyes - INNOCENT PROUD LOOK (large, slightly upturned)
-    eye_y = dog_cy - body_h//2 - head_r + 40
+    snout_y = ear_y + sc(90)
+    draw_ellipse(pixels, dog_cx, snout_y + sc(35), sc(50), sc(35), SNOUT, W, fill=True, outline=DOG_OUT, outline_width=sc(2))
+    
+    # Nose
+    nose_cy = snout_y + sc(35)
+    draw_ellipse(pixels, dog_cx, nose_cy + sc(15), sc(18), sc(15), NOSE, W, fill=True)
+    draw_ellipse(pixels, dog_cx - sc(7), nose_cy + sc(9), sc(6), sc(4), NOSE_HL, W, fill=True)
+    
+    # Forehead highlight
+    draw_ellipse(pixels, dog_cx, head_cy - head_r + sc(20), sc(15), sc(15), FOREHEAD_HL, W, fill=True)
+    
+    # Eyes - INNOCENT PROUD LOOK
+    eye_y = head_cy - head_r + sc(40)
     # Left eye
-    d.ellipse([dog_cx - 65, eye_y - 15, dog_cx - 25, eye_y + 25], fill=(255, 255, 255, 255))
-    d.ellipse([dog_cx - 55, eye_y - 5, dog_cx - 35, eye_y + 15], fill=(40, 30, 20, 255))  # pupil
-    d.ellipse([dog_cx - 50, eye_y - 2, dog_cx - 46, eye_y + 2], fill=(255, 255, 255, 255))  # catchlight
+    draw_ellipse(pixels, dog_cx - sc(45), eye_y, sc(20), sc(20), EYE_WHITE, W, fill=True)
+    draw_ellipse(pixels, dog_cx - sc(45), eye_y + sc(5), sc(10), sc(10), PUPIL, W, fill=True)
+    draw_circle(pixels, dog_cx - sc(48), eye_y - sc(1), sc(2), EYE_WHITE, W, fill=True)
     # Right eye
-    d.ellipse([dog_cx + 25, eye_y - 15, dog_cx + 65, eye_y + 25], fill=(255, 255, 255, 255))
-    d.ellipse([dog_cx + 35, eye_y - 5, dog_cx + 55, eye_y + 15], fill=(40, 30, 20, 255))
-    d.ellipse([dog_cx + 40, eye_y - 2, dog_cx + 44, eye_y + 2], fill=(255, 255, 255, 255))
-
+    draw_ellipse(pixels, dog_cx + sc(45), eye_y, sc(20), sc(20), EYE_WHITE, W, fill=True)
+    draw_ellipse(pixels, dog_cx + sc(45), eye_y + sc(5), sc(10), sc(10), PUPIL, W, fill=True)
+    draw_circle(pixels, dog_cx + sc(42), eye_y - sc(1), sc(2), EYE_WHITE, W, fill=True)
+    
     # Eyebrows - raised innocently
-    d.arc([dog_cx - 70, eye_y - 35, dog_cx - 20, eye_y + 5], 0, 180, fill=(160, 120, 50, 255), width=4)
-    d.arc([dog_cx + 20, eye_y - 35, dog_cx + 70, eye_y + 5], 0, 180, fill=(160, 120, 50, 255), width=4)
-
-    # Proud smirk (slight smile)
-    d.arc([dog_cx - 30, snout_y + 55, dog_cx + 30, snout_y + 85], 0, 180, fill=(100, 60, 30, 255), width=3)
-
-    # Front paws (resting proudly on fluff)
-    d.ellipse([dog_cx - 100, dog_cy + 60, dog_cx - 40, dog_cy + 120], fill=(220, 175, 85, 255), outline=(180, 140, 60, 255), width=2)
-    d.ellipse([dog_cx + 40, dog_cy + 60, dog_cx + 100, dog_cy + 120], fill=(220, 175, 85, 255), outline=(180, 140, 60, 255), width=2)
-
-    # Tail (wagging slightly, proud)
+    for ex in [dog_cx - sc(45), dog_cx + sc(45)]:
+        for i in range(sc(4)):
+            y = eye_y - sc(35) + i
+            base = (y * W + max(0, ex - sc(25))) * 3
+            for x in range(max(0, ex - sc(25)), min(W, ex + sc(25))):
+                if base + 2 < len(pixels):
+                    pixels[base] = BROW[0]
+                    pixels[base + 1] = BROW[1]
+                    pixels[base + 2] = BROW[2]
+                base += 3
+    
+    # Proud smirk
+    for i in range(sc(3)):
+        y = snout_y + sc(55) + i
+        for x in range(dog_cx - sc(30), dog_cx + sc(30)):
+            dx = x - dog_cx
+            if dx * dx < sc(30) * sc(30):
+                base = (y * W + x) * 3
+                if base + 2 < len(pixels):
+                    pixels[base] = SMILE[0]
+                    pixels[base + 1] = SMILE[1]
+                    pixels[base + 2] = SMILE[2]
+    
+    # Front paws
+    draw_ellipse(pixels, dog_cx - sc(70), dog_cy + sc(90), sc(30), sc(30), DOG, W, fill=True, outline=DOG_OUT, outline_width=sc(2))
+    draw_ellipse(pixels, dog_cx + sc(70), dog_cy + sc(90), sc(30), sc(30), DOG, W, fill=True, outline=DOG_OUT, outline_width=sc(2))
+    
+    # Tail (wagging)
     for i in range(5):
-        x = dog_cx + body_w//2 + 10 + i * 12
-        y = dog_cy - 20 + int(15 * math.sin(i * 0.8))
-        d.ellipse([x-15, y-15, x+15, y+15], fill=(220, 175, 85, 255), outline=(180, 140, 60, 255), width=2)
-
-    # === FLUFF ON DOG (some stuck to fur) ===
-    for (fx, fy, fs) in [(dog_cx - 80, dog_cy - 80, 18), (dog_cx + 70, dog_cy - 90, 15), (dog_cx - 20, dog_cy - 120, 12), (dog_cx + 120, dog_cy - 40, 14)]:
-        d.ellipse([fx-fs, fy-fs, fx+fs, fy+fs], fill=(255, 255, 250, 230), outline=(220, 215, 200, 180))
-
+        x = dog_cx + body_w//2 + sc(10) + i * sc(12)
+        y = dog_cy - sc(20) + int(sc(15) * math.sin(i * 0.8))
+        draw_circle(pixels, x, y, sc(15), DOG, W, fill=True, outline=DOG_OUT, outline_width=sc(2))
+    
+    # Fluff on dog
+    for (fx, fy, fs) in [(dog_cx - sc(40), dog_cy - sc(40), sc(9)), (dog_cx + sc(35), dog_cy - sc(45), sc(7)), (dog_cx - sc(10), dog_cy - sc(60), sc(6)), (dog_cx + sc(60), dog_cy - sc(20), sc(7))]:
+        draw_circle(pixels, fx, fy, fs, FLUFF, W, fill=True, outline=FLUFF_OUT, outline_width=1)
+    
     # === SPEECH BUBBLE (denial) ===
-    bx, by = dog_cx - 220, dog_cy - body_h//2 - head_r - 160
-    bw, bh = 440, 100
-    d.rounded_rectangle([bx, by, bx+bw, by+bh], radius=25, fill=(255, 255, 255, 255), outline=(180, 140, 60, 255), width=3)
-    # Bubble tail
-    d.polygon([(dog_cx - 20, by+bh), (dog_cx - 5, by+bh+20), (dog_cx + 10, by+bh)], fill=(255, 255, 255, 255), outline=(180, 140, 60, 255))
-    # Text
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 36)
-    except:
-        font = ImageFont.load_default()
+    bx, by = dog_cx - sc(220), head_cy - head_r - sc(160)
+    bw, bh = sc(440), sc(100)
+    draw_rounded_rect(pixels, bx, by, bx + bw, by + bh, sc(25), BUBBLE, W, fill=True, outline=BUBBLE_OUT, outline_width=sc(3))
+    
+    # Bubble tail (triangle)
+    draw_polygon(pixels, [(dog_cx - sc(20), by + bh), (dog_cx - sc(5), by + bh + sc(20)), (dog_cx + sc(10), by + bh)], BUBBLE, W)
+    draw_polygon(pixels, [(dog_cx - sc(20), by + bh), (dog_cx - sc(5), by + bh + sc(20)), (dog_cx + sc(10), by + bh)], BUBBLE_OUT, W)  # outline
+    
+    # Text "I DIDN'T DO IT" - simple pixel font rendering
+    # Draw block letters manually
+    def draw_char(pixels, ch, x, y, color, scale=1):
+        # Simple 5x7 font for caps
+        font = {
+            'I': [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111],
+            'D': [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+            'N': [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+            'T': [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            'O': [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'A': [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'E': [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+            "'": [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+            ' ': [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+        }
+        pattern = font.get(ch, font[' '])
+        r, g, b = color
+        char_w = 5 * scale
+        char_h = 7 * scale
+        for row_idx, row_bits in enumerate(pattern):
+            for col in range(5):
+                if row_bits & (1 << (4 - col)):
+                    for sy in range(scale):
+                        for sx in range(scale):
+                            px = x + col * scale + sx
+                            py = y + row_idx * scale + sy
+                            if 0 <= px < W and 0 <= py < H:
+                                idx = (py * W + px) * 3
+                                pixels[idx] = r
+                                pixels[idx + 1] = g
+                                pixels[idx + 2] = b
+        return char_w
+    
     text = "I DIDN'T DO IT"
-    tb = d.textbbox((0, 0), text, font=font)
-    tw, th = tb[2] - tb[0], tb[3] - tb[1]
-    d.text((bx + (bw - tw)//2, by + (bh - th)//2 - 2), text, font=font, fill=(80, 50, 20, 255))
+    tx = bx + (bw - len(text) * sc(5) * 2) // 2
+    ty = by + (bh - sc(7) * 2) // 2
+    for ch in text:
+        tx += draw_char(pixels, ch, tx, ty, TEXT, scale=2) + sc(2)
+    
+    # Caption at bottom
+    cap = "Sofa? What sofa? "
+    tx = W // 2 - len(cap) * sc(5) // 2
+    ty = sc(990)
+    for ch in cap:
+        tx += draw_char(pixels, ch, tx, ty, CAPTION, scale=1) + 1
+    # Paw print emoji approximation
+    for (px, py) in [(tx + 2, ty), (tx + 6, ty), (tx + 10, ty), (tx + 14, ty), (tx + 4, ty - 4)]:
+        draw_circle(pixels, px, py, 2, CAPTION, W, fill=True)
+    
+    return pixels
 
-    # === TITLE/CAPTION at bottom ===
-    try:
-        font2 = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
-    except:
-        font2 = ImageFont.load_default()
-    cap = "Sofa? What sofa? 🐾"
-    cb = d.textbbox((0, 0), cap, font=font2)
-    cw, ch = cb[2] - cb[0], cb[3] - cb[1]
-    d.text((W//2 - cw//2, 990), cap, font=font2, fill=(120, 90, 50, 255))
-
-    # Save
+def main():
+    pixels = generate_scene()
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    img.convert("RGB").save(OUT, "PNG", optimize=True)
+    write_png(OUT, W, H, pixels)
     print(f"Saved {OUT} ({os.path.getsize(OUT)} bytes)")
 
 if __name__ == "__main__":
