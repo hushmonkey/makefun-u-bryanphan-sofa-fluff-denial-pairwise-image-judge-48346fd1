@@ -36,7 +36,7 @@ def main():
             d.ellipse([ox-25, oy-25, ox+25, oy+25], fill=(255, 255, 250, 230), outline=(220, 215, 200, 180))
 
     # Floating fluff bits
-    for i in range(35):
+    for i in range(45):
         x = 100 + (i * 23) % 850
         y = 300 + (i * 37) % 400
         sz = 8 + (i % 4) * 6
@@ -69,6 +69,9 @@ def main():
     # Nose (black, shiny)
     d.ellipse([dog_cx - 18, snout_y + 20, dog_cx + 18, snout_y + 50], fill=(30, 30, 30, 255))
     d.ellipse([dog_cx - 10, snout_y + 25, dog_cx - 4, snout_y + 33], fill=(80, 80, 80, 255))  # highlight
+    # Forehead highlight (proud gleam)
+    d.ellipse([dog_cx - 15, dog_cy - body_h//2 - head_r + 5, dog_cx + 15, dog_cy - body_h//2 - head_r + 35],
+              fill=(255, 230, 180, 120))
 
     # Eyes - INNOCENT PROUD LOOK (large, slightly upturned)
     eye_y = dog_cy - body_h//2 - head_r + 40
