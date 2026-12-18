@@ -35,12 +35,13 @@ def main():
             oy = cy + int(r * 0.7 * math.sin(ang))
             d.ellipse([ox-25, oy-25, ox+25, oy+25], fill=(255, 255, 250, 230), outline=(220, 215, 200, 180))
 
-    # Floating fluff bits
-    for i in range(45):
-        x = 100 + (i * 23) % 850
-        y = 300 + (i * 37) % 400
-        sz = 8 + (i % 4) * 6
-        d.ellipse([x-sz, y-sz, x+sz, y+sz], fill=(255, 255, 250, 200), outline=(220, 215, 200, 120))
+    # Floating fluff bits (enhanced: more particles, varied sizes)
+    for i in range(55):
+        x = 100 + (i * 19) % 850
+        y = 300 + (i * 31) % 400
+        sz = 6 + (i % 5) * 7
+        alpha = 180 + (i % 3) * 25
+        d.ellipse([x-sz, y-sz, x+sz, y+sz], fill=(255, 255, 250, alpha), outline=(220, 215, 200, 100))
 
     # === GOLDEN RETRIEVER ===
     dog_cx, dog_cy = 512, 680
